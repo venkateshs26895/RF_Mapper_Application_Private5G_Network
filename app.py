@@ -736,6 +736,9 @@ st.sidebar.title("🔎 Network Filters")
 st.sidebar.caption("Filters apply to the map, KPIs, charts and records.")
 
 filtered = df.copy()
+# Comparison dataset intentionally ignores the PCI and Cell ID sidebar filters,
+# so selecting one serving cell does not hide the other cell from comparison.
+comparison_filtered = df.copy()
 filter_fields = [
     ("PLMN", mapping["PLMN"], "flt_plmn"),
     ("Technology", technology_col, "flt_tech"),
@@ -750,9 +753,12 @@ for label, col, key in filter_fields:
     if col and col in df.columns:
         selected = choose_filter(label, df[col], key)
         if selected:
-            filtered = filtered[
-                filtered[col].astype(str).str.strip().isin(selected)
-            ]
+            selected_mask = df[col].astype(str).str.strip().isin(selected)
+            filtered = filtered.loc[selected_mask.reindex(filtered.index, fill_value=False)]
+            if label not in ("Cell ID", "PCI / PSC"):
+                comparison_filtered = comparison_filtered.loc[
+                    comparison_filtered[col].astype(str).str.strip().isin(selected)
+                ]
 
 if filtered.empty:
     st.warning(
@@ -777,9 +783,14 @@ if filtered["_parsed_time"].notna().any():
             pd.Timestamp(date_range[1]) + pd.Timedelta(days=1)
             - pd.Timedelta(microseconds=1)
         )
-        filtered = filtered[
+        time_mask = (
             filtered["_parsed_time"].isna()
             | filtered["_parsed_time"].between(start_dt, end_dt)
+        )
+        filtered = filtered.loc[time_mask]
+        comparison_filtered = comparison_filtered[
+            comparison_filtered["_parsed_time"].isna()
+            | comparison_filtered["_parsed_time"].between(start_dt, end_dt)
         ]
 
 st.sidebar.markdown("---")
@@ -926,9 +937,9 @@ if cell_identity_cols:
 
 # ------------------------- tabs -------------------------
 
-tab_overview, tab_map, tab_analytics, tab_mobility, tab_records, tab_export = st.tabs([
+tab_overview, tab_map, tab_analytics, tab_mobility, tab_cell_compare, tab_records, tab_export = st.tabs([
     "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics",
-    "🚗 Mobility", "📋 Measurements", "⬇️ Export"
+    "🚗 Mobility", "📡 Cell-wise RF Comparison", "📋 Measurements", "⬇️ Export"
 ])
 
 with tab_overview:
@@ -1218,6 +1229,173 @@ with tab_mobility:
         "Reliable handover counts require timestamped serving-cell records "
         "or explicit event markers."
     )
+
+
+with tab_cell_compare:
+    st.markdown("#### PCI / PSC-wise RF performance comparison")
+    st.caption(
+        "This comparison uses the active PLMN, technology, band, TAC, ARFCN and date filters, "
+        "but deliberately ignores the sidebar PCI and Cell ID filters so that two cells can "
+        "be compared side by side. RF quality and value-range filters are also excluded to "
+        "avoid biasing the per-cell averages."
+    )
+
+    pci_col = mapping.get("PCI")
+    if not pci_col or pci_col not in comparison_filtered.columns:
+        st.warning("PCI / PSC column was not detected. A cell-wise comparison cannot be created.")
+    else:
+        compare_data = comparison_filtered.copy()
+        compare_data[pci_col] = compare_data[pci_col].astype("string").str.strip()
+        compare_data = compare_data[
+            compare_data[pci_col].notna() & compare_data[pci_col].ne("")
+        ].copy()
+        pci_options = safe_unique(compare_data[pci_col])
+
+        if len(pci_options) < 2:
+            st.warning(
+                f"Only {len(pci_options)} PCI / PSC value(s) are available in the comparison dataset. "
+                "At least two are required. Check the uploaded records and active non-PCI filters."
+            )
+            if pci_options:
+                st.write("Detected PCI / PSC:", ", ".join(pci_options))
+        else:
+            preferred = [v for v in ["21", "51"] if v in pci_options]
+            default_pcis = preferred if len(preferred) == 2 else pci_options[:2]
+            selected_pcis = st.multiselect(
+                "Select two or more PCI / PSC values to compare",
+                options=pci_options,
+                default=default_pcis,
+                key="cell_comparison_pcis"
+            )
+
+            if len(selected_pcis) < 2:
+                st.info("Select at least two PCI / PSC values to display the comparison.")
+            else:
+                compare_data = compare_data[
+                    compare_data[pci_col].isin(selected_pcis)
+                ].copy()
+
+                compare_rows = []
+                for pci_value in selected_pcis:
+                    cell_data = compare_data[compare_data[pci_col] == pci_value]
+                    item = {
+                        "PCI / PSC": pci_value,
+                        "Samples": int(len(cell_data)),
+                        "GPS points": int(cell_data[[lat_col, lon_col]].dropna().shape[0]),
+                    }
+                    if mapping.get("Cell ID"):
+                        item["Cell ID(s)"] = ", ".join(
+                            safe_unique(cell_data[mapping["Cell ID"]])[:8]
+                        )
+                    for metric in ["RSRP", "RSRQ", "SINR"]:
+                        source = rf_source_cols.get(metric)
+                        if source and source in cell_data.columns:
+                            values = numeric_series(cell_data[source]).dropna()
+                            item[f"Avg {metric}"] = round(values.mean(), 2) if not values.empty else np.nan
+                            if metric == "RSRP":
+                                item["Min RSRP"] = round(values.min(), 2) if not values.empty else np.nan
+                                item["Max RSRP"] = round(values.max(), 2) if not values.empty else np.nan
+                        else:
+                            item[f"Avg {metric}"] = np.nan
+                            if metric == "RSRP":
+                                item["Min RSRP"] = np.nan
+                                item["Max RSRP"] = np.nan
+                    item["Mean Latitude"] = round(cell_data[lat_col].mean(), 6) if not cell_data.empty else np.nan
+                    item["Mean Longitude"] = round(cell_data[lon_col].mean(), 6) if not cell_data.empty else np.nan
+                    item["North-South span (km)"] = round(
+                        (cell_data[lat_col].max() - cell_data[lat_col].min()) * 111.32, 3
+                    ) if len(cell_data) else np.nan
+                    item["East-West span (km)"] = round(
+                        (cell_data[lon_col].max() - cell_data[lon_col].min())
+                        * 111.32 * np.cos(np.radians(cell_data[lat_col].mean())), 3
+                    ) if len(cell_data) else np.nan
+                    compare_rows.append(item)
+
+                comparison_summary = pd.DataFrame(compare_rows)
+                metric_cols = [c for c in ["Samples", "GPS points", "Avg RSRP", "Avg RSRQ", "Avg SINR", "Min RSRP", "Max RSRP"] if c in comparison_summary.columns]
+                metric_grid = st.columns(min(4, len(selected_pcis)))
+                for idx, pci_value in enumerate(selected_pcis):
+                    row_data = comparison_summary[comparison_summary["PCI / PSC"] == pci_value].iloc[0]
+                    with metric_grid[idx % len(metric_grid)]:
+                        st.markdown(f"**PCI {pci_value}**")
+                        st.metric("Samples", f"{int(row_data['Samples']):,}")
+                        if "Avg RSRP" in row_data and pd.notna(row_data["Avg RSRP"]):
+                            st.metric("Average RSRP", f"{row_data['Avg RSRP']:.2f} dBm")
+                        if "Avg RSRQ" in row_data and pd.notna(row_data["Avg RSRQ"]):
+                            st.metric("Average RSRQ", f"{row_data['Avg RSRQ']:.2f} dB")
+                        if "Avg SINR" in row_data and pd.notna(row_data["Avg SINR"]):
+                            st.metric("Average SINR", f"{row_data['Avg SINR']:.2f} dB")
+
+                st.markdown("**Cell-wise RF statistics and geographic extent**")
+                st.dataframe(comparison_summary, hide_index=True, use_container_width=True)
+
+                chart_metrics = [m for m in ["Avg RSRP", "Avg RSRQ", "Avg SINR"] if m in comparison_summary.columns and comparison_summary[m].notna().any()]
+                if chart_metrics:
+                    chart_choice = st.selectbox(
+                        "RF metric for side-by-side chart",
+                        chart_metrics,
+                        key="cell_comparison_chart_metric"
+                    )
+                    chart_frame = comparison_summary.set_index("PCI / PSC")[[chart_choice]]
+                    st.bar_chart(chart_frame)
+
+                st.markdown("**Geographic distribution of selected PCI / PSC values**")
+                geo = compare_data.dropna(subset=[lat_col, lon_col]).copy()
+                if not geo.empty:
+                    map_center = [geo[lat_col].mean(), geo[lon_col].mean()]
+                    compare_map = folium.Map(
+                        location=map_center, zoom_start=14,
+                        control_scale=True, tiles="OpenStreetMap",
+                        prefer_canvas=True
+                    )
+                    Fullscreen(position="topright").add_to(compare_map)
+                    pci_colors = {value: pci_color(value) for value in selected_pcis}
+                    for pci_value in selected_pcis:
+                        pci_geo = geo[geo[pci_col] == pci_value]
+                        coords = pci_geo[[lat_col, lon_col]].values.tolist()
+                        if len(coords) > 1:
+                            folium.PolyLine(
+                                coords, color=pci_colors[pci_value], weight=3,
+                                opacity=0.65, tooltip=f"PCI {pci_value} drive-test path"
+                            ).add_to(compare_map)
+                        # Limit rendered markers for large drive-test files while retaining all samples in statistics.
+                        marker_data = pci_geo if len(pci_geo) <= 3000 else pci_geo.iloc[::max(1, len(pci_geo)//3000)]
+                        for _, point in marker_data.iterrows():
+                            popup_parts = [
+                                f"<b>PCI / PSC:</b> {html.escape(str(pci_value))}",
+                                f"<b>Latitude:</b> {point[lat_col]:.6f}",
+                                f"<b>Longitude:</b> {point[lon_col]:.6f}",
+                            ]
+                            for metric in ["RSRP", "RSRQ", "SINR"]:
+                                source = rf_source_cols.get(metric)
+                                if source and source in point.index and pd.notna(point[source]):
+                                    popup_parts.append(f"<b>{metric}:</b> {float(point[source]):.2f}")
+                            folium.CircleMarker(
+                                [point[lat_col], point[lon_col]], radius=5,
+                                color=pci_colors[pci_value], fill=True,
+                                fill_color=pci_colors[pci_value], fill_opacity=0.85,
+                                weight=1, popup=folium.Popup("<br>".join(popup_parts), max_width=300),
+                                tooltip=f"PCI {pci_value}"
+                            ).add_to(compare_map)
+                    bounds = geo[[lat_col, lon_col]].values.tolist()
+                    if bounds:
+                        compare_map.fit_bounds(bounds, padding=(25, 25))
+                    folium.LayerControl(collapsed=False).add_to(compare_map)
+                    components.html(compare_map.get_root().render(), height=620, scrolling=False)
+                    st.caption(
+                        "All available GPS samples are included in the statistics. For display performance, "
+                        "the map may draw a representative subset when a PCI has more than 3,000 samples."
+                    )
+                else:
+                    st.info("No valid GPS points are available for the selected PCI / PSC values.")
+
+                st.download_button(
+                    "⬇️ Download cell comparison CSV",
+                    data=comparison_summary.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="private_5g_cell_wise_comparison.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
 
 
 with tab_records:
