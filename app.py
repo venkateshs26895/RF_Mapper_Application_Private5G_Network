@@ -1,6 +1,12 @@
 import io
 import re
 import html
+import csv
+import shutil
+import json
+import hashlib
+from datetime import datetime
+from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -9,6 +15,13 @@ import folium
 from folium.plugins import HeatMap, Fullscreen
 from streamlit_folium import st_folium
 import matplotlib.pyplot as plt
+
+try:
+    from streamlit_autorefresh import st_autorefresh
+    AUTO_REFRESH_AVAILABLE = True
+except ImportError:
+    st_autorefresh = None
+    AUTO_REFRESH_AVAILABLE = False
 
 # ============================================================
 # 5G PRIVATE NETWORK RF DRIVE TEST ANALYTICS
@@ -100,6 +113,22 @@ def rf_color(value, parameter):
         "Poor": "#dc2626",
     }.get(grade, "#64748b")
 
+# Bright, high-contrast colours used to identify PCI/PSC values on the map.
+PCI_COLOR_PALETTE = [
+    "#FF1744", "#00C853", "#2979FF", "#FF9100", "#D500F9",
+    "#00B8D4", "#F50057", "#76FF03", "#651FFF", "#FF6D00",
+    "#1DE9B6", "#C51162", "#304FFE", "#AEEA00", "#F9A825",
+    "#AA00FF", "#00BFA5", "#FF3D00", "#3D5AFE", "#64DD17",
+]
+
+def pci_color(value):
+    """Return a stable bright colour for a PCI/PSC, independent of filters."""
+    if pd.isna(value) or not str(value).strip():
+        return "#64748b"
+    pci_key = str(value).strip()
+    index = int(hashlib.sha1(pci_key.encode("utf-8")).hexdigest(), 16) % len(PCI_COLOR_PALETTE)
+    return PCI_COLOR_PALETTE[index]
+
 def metric_value(frame, col, operation="mean", decimals=1):
     if not col or col not in frame.columns:
         return "—"
@@ -109,12 +138,11 @@ def metric_value(frame, col, operation="mean", decimals=1):
     value = vals.mean() if operation == "mean" else vals.min() if operation == "min" else vals.max()
     return f"{value:.{decimals}f}"
 
-def make_excel(sheets):
+def make_excel(dataframe, summary):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for sheet_name, dataframe in sheets.items():
-            safe_name = str(sheet_name)[:31]
-            dataframe.to_excel(writer, sheet_name=safe_name, index=False)
+        dataframe.to_excel(writer, sheet_name="Filtered Measurements", index=False)
+        summary.to_excel(writer, sheet_name="KPI Summary", index=False)
     output.seek(0)
     return output.getvalue()
 
@@ -171,83 +199,255 @@ def make_map(data, lat_col, lon_col, param_col, param_name, cell_col=None,
                 if col and col in data.columns and pd.notna(row[col]):
                     details.append(f"<b>{label}:</b> {html.escape(str(row[col]))}")
             popup = folium.Popup("<br>".join(details), max_width=330)
+            # PCI/PSC determines marker colour; use RF quality only when PCI is absent.
+            marker_color = pci_color(row[pci_col]) if pci_col and pci_col in data.columns and pd.notna(row[pci_col]) else rf_color(value, param_name)
+            pci_text = f" | PCI: {row[pci_col]}" if pci_col and pci_col in data.columns and pd.notna(row[pci_col]) else ""
             folium.CircleMarker(
-                [row[lat_col], row[lon_col]], radius=5,
-                color=rf_color(value, param_name), fill=True,
-                fill_color=rf_color(value, param_name), fill_opacity=0.9,
-                weight=1, popup=popup,
-                tooltip=f"{param_name}: {value:.1f}"
+                [row[lat_col], row[lon_col]], radius=6,
+                color=marker_color, fill=True,
+                fill_color=marker_color, fill_opacity=0.95,
+                weight=1.5, popup=popup,
+                tooltip=f"{param_name}: {value:.1f}{pci_text}"
             ).add_to(m)
 
     folium.LayerControl(collapsed=True).add_to(m)
     return m
 
-# ------------------------- upload -------------------------
 
-uploaded = st.file_uploader(
-    "Upload a drive-test file (Gyokov TXT, CSV or Excel)",
-    type=["txt", "csv", "xlsx", "xls"],
-    help="Gyokov Pro tab-separated TXT is supported, along with CSV and Excel files."
-)
+# ------------------------- Gyokov TXT / live-folder ingestion -------------------------
 
-if uploaded is None:
-    st.info("Upload an RF log to begin. The dashboard will detect common G-Net Track, Gyokov and normalized RF column names.")
-    st.markdown("""
-    **Supported upload formats:** Gyokov Pro tab-separated `.txt`, `.csv`, `.xlsx` and `.xls`.
+APP_DIR = Path(__file__).resolve().parent
+LIVE_DIR = APP_DIR / "live_data"
+INCOMING_DIR = LIVE_DIR / "incoming"
+ARCHIVE_DIR = LIVE_DIR / "archive"
+OUTPUT_DIR = LIVE_DIR / "output"
+MASTER_CSV = OUTPUT_DIR / "rf_master.csv"
+IMPORT_STATUS_JSON = OUTPUT_DIR / "import_status.json"
 
-    **Recognized RF source mappings**
-    - RSRP: `RSRP`, `Level`, `SecondCell_RSRP`, `CSI_RSRP`
-    - RSSI: `RSSI`, `LTERSSI`
-    - RSRQ: `RSRQ`, `Qual`, `SecondCell_RSRQ`, `CSI_RSRQ`
-    - SINR: `SINR`, `SNR`, `SecondCell_SNR`, `CSI_SNR`
-    - Cell identity: `CellID`, `Cell ID`, `NCI`, `ECI`, `XCI`
-    """)
-    st.stop()
+for folder in (INCOMING_DIR, ARCHIVE_DIR, OUTPUT_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
+
+def make_unique_headers(headers):
+    result, counts = [], {}
+    for index, item in enumerate(headers):
+        name = str(item).strip() or f"Unnamed_Column_{index + 1}"
+        if name in counts:
+            counts[name] += 1
+            name = f"{name}_{counts[name]}"
+        else:
+            counts[name] = 0
+        result.append(name)
+    return result
+
+def read_gyokov_txt(source):
+    """Read a Gyokov tab-separated export while retaining its original columns."""
+    if hasattr(source, "read"):
+        raw = source.read()
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8-sig", errors="replace")
+        else:
+            text = str(raw)
+    else:
+        text = Path(source).read_text(encoding="utf-8-sig", errors="replace")
+
+    rows = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        row = next(csv.reader([line], delimiter="\t", quotechar='"'))
+        if row:
+            row[-1] = row[-1].strip()
+            if row[-1] == "\\":
+                row[-1] = ""
+            elif row[-1].endswith("\\"):
+                row[-1] = row[-1][:-1].strip()
+        rows.append(row)
+
+    if len(rows) < 2:
+        raise ValueError("Gyokov TXT must contain a header and at least one data row.")
+
+    headers = make_unique_headers(rows[0])
+    width = max(len(headers), max(len(row) for row in rows[1:]))
+    while len(headers) < width:
+        headers.append(f"Extra_Column_{len(headers) + 1}")
+
+    normalized = [row[:width] + [""] * max(0, width - len(row)) for row in rows[1:]]
+    frame = pd.DataFrame(normalized, columns=headers, dtype=str).fillna("")
+    return frame.apply(lambda col: col.astype(str).str.strip())
+
+def _row_hashes(frame):
+    # Stable row-level fingerprints prevent duplicate rows on repeated imports.
+    stable = frame.fillna("").astype(str)
+    return pd.util.hash_pandas_object(stable, index=False).astype(str)
+
+def append_to_master(new_frame):
+    if new_frame.empty:
+        return 0, 0
+    new_frame = new_frame.copy().fillna("")
+    if MASTER_CSV.exists():
+        old = pd.read_csv(MASTER_CSV, dtype=str, keep_default_na=False, low_memory=False)
+        combined = pd.concat([old, new_frame], ignore_index=True, sort=False).fillna("")
+    else:
+        combined = new_frame
+
+    hashes = _row_hashes(combined)
+    keep = ~hashes.duplicated(keep="first")
+    deduped = combined.loc[keep].copy()
+    added = max(0, len(deduped) - (len(pd.read_csv(MASTER_CSV, dtype=str, keep_default_na=False))
+                                  if MASTER_CSV.exists() else 0))
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    deduped.to_csv(MASTER_CSV, index=False, encoding="utf-8-sig")
+    return added, len(deduped)
+
+def read_import_status():
+    if IMPORT_STATUS_JSON.exists():
+        try:
+            return json.loads(IMPORT_STATUS_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+def write_import_status(status):
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    IMPORT_STATUS_JSON.write_text(json.dumps(status, indent=2), encoding="utf-8")
+
+def process_incoming_gyokov_files(stable_only=False):
+    candidates = sorted(INCOMING_DIR.glob("*.txt"))
+    if not candidates:
+        return 0, (len(pd.read_csv(MASTER_CSV, dtype=str, keep_default_na=False)) if MASTER_CSV.exists() else 0), ["No .txt files found in live_data/incoming."]
+    total_added, total_rows, messages = 0, 0, []
+    observations = st.session_state.setdefault("_gyokov_file_observations", {})
+    for path in candidates:
+        try:
+            stat = path.stat()
+            if stat.st_size == 0:
+                messages.append(f"Skipped empty file: {path.name}")
+                continue
+            signature = (stat.st_size, stat.st_mtime_ns)
+            if stable_only:
+                previous = observations.get(path.name)
+                if previous != signature:
+                    observations[path.name] = signature
+                    messages.append(f"Waiting for copy to finish: {path.name}")
+                    continue
+            frame = read_gyokov_txt(path)
+            stat_after = path.stat()
+            if signature != (stat_after.st_size, stat_after.st_mtime_ns):
+                observations[path.name] = (stat_after.st_size, stat_after.st_mtime_ns)
+                messages.append(f"Skipped file still changing: {path.name}")
+                continue
+            added, total_rows = append_to_master(frame)
+            total_added += added
+            destination = ARCHIVE_DIR / path.name
+            counter = 1
+            while destination.exists():
+                destination = ARCHIVE_DIR / f"{path.stem}_{counter}{path.suffix}"
+                counter += 1
+            shutil.move(str(path), str(destination))
+            observations.pop(path.name, None)
+            status = {
+                "last_file": path.name,
+                "processed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "rows_read": int(len(frame)),
+                "rows_added": int(added),
+                "master_rows": int(total_rows),
+                "archived_as": destination.name,
+            }
+            write_import_status(status)
+            messages.append(f"Processed {path.name}: {len(frame):,} rows read, {added:,} new rows added.")
+        except Exception as exc:
+            messages.append(f"Could not process {path.name}: {exc}")
+    return total_added, total_rows, messages
+
+# ------------------------- data sources -------------------------
+
+st.subheader("📥 RF data input")
+st.caption("Use the existing Excel/CSV upload, upload a Gyokov TXT directly, or process TXT files copied into live_data/incoming.")
+
+upload_col, folder_col = st.columns([1.25, 1])
+with upload_col:
+    uploaded = st.file_uploader(
+        "Upload drive-test data",
+        type=["xlsx", "xls", "csv", "txt"],
+        help="Supports Excel, CSV and Gyokov tab-separated TXT."
+    )
+
+with folder_col:
+    st.markdown("**Folder-based import**")
+    st.code(str(INCOMING_DIR), language=None)
+    auto_enabled = st.toggle("Automatically check this folder", value=True, key="auto_gyokov_import")
+    refresh_seconds = st.selectbox("Check interval", [10, 15, 30, 60], index=1, format_func=lambda x: f"Every {x} seconds")
+    if st.button("🔄 Process new Gyokov TXT files now", use_container_width=True):
+        added_rows, master_rows, import_messages = process_incoming_gyokov_files(stable_only=False)
+        for message in import_messages:
+            st.write("• " + message)
+        if added_rows:
+            st.success(f"Added {added_rows:,} new records. Master dataset now contains {master_rows:,} rows.")
+        st.rerun()
+
+if auto_enabled:
+    if AUTO_REFRESH_AVAILABLE:
+        st_autorefresh(interval=refresh_seconds * 1000, key="gyokov_folder_poll")
+        auto_added, auto_master_rows, auto_messages = process_incoming_gyokov_files(stable_only=True)
+        for msg in auto_messages:
+            if msg.startswith("Processed") or msg.startswith("Could not"):
+                st.info(msg)
+        if auto_added:
+            st.success(f"Automatic import: {auto_added:,} new rows added. Master dataset now has {auto_master_rows:,} rows.")
+            st.rerun()
+    else:
+        st.warning("Automatic refresh needs streamlit-autorefresh. Install it with: python -m pip install streamlit-autorefresh")
+
+status = read_import_status()
+st.markdown("#### 📋 Import status")
+status_cols = st.columns(4)
+status_cols[0].metric("Master records", f"{len(pd.read_csv(MASTER_CSV, dtype=str, keep_default_na=False, low_memory=False)):,}" if MASTER_CSV.exists() else "0")
+status_cols[1].metric("Last file", status.get("last_file", "—"))
+status_cols[2].metric("Rows added last time", f"{status.get('rows_added', '—'):,}" if isinstance(status.get("rows_added"), int) else "—")
+status_cols[3].metric("Last processed", status.get("processed_at", "—"))
+if status:
+    st.caption(f"Last file contained {status.get('rows_read', '—')} rows; archived as {status.get('archived_as', '—')}.")
 
 try:
-    filename = uploaded.name.lower()
-    if filename.endswith(".txt"):
-        # Gyokov Pro exports are normally tab-separated. Detect common delimiters
-        # from the first line so TXT variants can also be imported safely.
-        sample = uploaded.getvalue()[:8192]
-        try:
-            sample_text = sample.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            sample_text = sample.decode("latin-1", errors="replace")
-        first_line = sample_text.splitlines()[0] if sample_text.splitlines() else ""
-        delimiter = "\t" if first_line.count("\t") >= max(first_line.count(","), first_line.count(";")) else (";" if first_line.count(";") > first_line.count(",") else ",")
-        uploaded.seek(0)
-        try:
-            raw_df = pd.read_csv(uploaded, sep=delimiter, low_memory=False, encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            uploaded.seek(0)
-            raw_df = pd.read_csv(uploaded, sep=delimiter, low_memory=False, encoding="latin-1")
-    elif filename.endswith(".csv"):
-        try:
-            raw_df = pd.read_csv(uploaded, low_memory=False)
-        except UnicodeDecodeError:
-            uploaded.seek(0)
-            raw_df = pd.read_csv(uploaded, encoding="latin-1", low_memory=False)
+    if uploaded is not None:
+        file_name = uploaded.name
+        suffix = Path(file_name).suffix.lower()
+        if suffix == ".txt":
+            raw_df = read_gyokov_txt(uploaded)
+        elif suffix == ".csv":
+            try:
+                raw_df = pd.read_csv(uploaded, low_memory=False)
+            except UnicodeDecodeError:
+                uploaded.seek(0)
+                raw_df = pd.read_csv(uploaded, encoding="latin-1", low_memory=False)
+        else:
+            raw_df = pd.read_excel(uploaded)
+        st.success(f"Loaded **{file_name}** — {len(raw_df):,} rows and {len(raw_df.columns):,} columns.")
+    elif MASTER_CSV.exists():
+        raw_df = pd.read_csv(MASTER_CSV, dtype=str, keep_default_na=False, low_memory=False)
+        st.success(f"Loaded live master dataset — {len(raw_df):,} rows.")
     else:
-        raw_df = pd.read_excel(uploaded)
+        st.info("No dataset loaded yet. Upload a file or copy Gyokov TXT logs into the incoming folder. Automatic folder checking can import them when enabled.")
+        st.markdown("""
+        **Gyokov RF field mapping**
+        - RSRP: `Level`
+        - RSSI: `LTERSSI`
+        - RSRQ: `Qual`
+        - SINR: `SNR`
+        - Cell ID: `CellID`
+        """)
+        st.stop()
 except Exception as exc:
-    st.error(f"Could not read the uploaded file: {exc}")
+    st.error(f"Could not read the selected RF file: {exc}")
     st.stop()
-
-raw_df.columns = [str(c).strip() for c in raw_df.columns]
-if raw_df.empty:
-    st.error("The uploaded file contains no data rows.")
-    st.stop()
-
-st.success(f"Loaded **{uploaded.name}** — {len(raw_df):,} rows and {len(raw_df.columns):,} columns.")
 
 # ------------------------- column detection -------------------------
 
 cols = raw_df.columns.tolist()
 mapping = {
-    "PLMN": find_col(cols, ["PLMN", "PLMN ID", "Operator", "Operatorname"]),
+    "PLMN": find_col(cols, ["PLMN", "PLMN ID", "Operator"]),
     "Cell ID": find_col(cols, ["Cell ID", "CellID", "NR Cell ID", "NCI", "ECI", "XCI", "CGI"]),
-    "PCI": find_col(cols, ["PCI", "Physical Cell ID", "Physical_Cell_ID"]),
+    "PCI": find_col(cols, ["PCI", "PSC", "Physical Cell ID", "Physical_Cell_ID"]),
     "TAC": find_col(cols, ["TAC", "Tracking Area Code", "LAC"]),
     "ARFCN": find_col(cols, ["NR ARFCN", "ARFCN", "EARFCN"]),
     "Band": find_col(cols, ["Band", "NR Band", "LTE Band"]),
@@ -258,21 +458,9 @@ mapping = {
     "Time": find_col(cols, ["Time"]),
     "Speed": find_col(cols, ["Speed", "Speed_kmh", "Velocity"]),
     "Event": find_col(cols, ["Event", "EVENT", "Details", "EVENT_DETAILS"]),
-    "Technology": find_col(cols, ["NetworkTech", "Network Technology", "Technology", "Mode"]),
-    "CQI": find_col(cols, ["CQI", "Channel Quality Indicator"]),
     "DL Throughput": find_col(cols, ["DL bitrate", "DL_bitrate", "DL Throughput", "Download"]),
     "UL Throughput": find_col(cols, ["UL bitrate", "UL_bitrate", "UL Throughput", "Upload"]),
     "Ping": find_col(cols, ["Ping", "PING", "Ping_ms", "Latency"]),
-    "Device": find_col(cols, ["Device", "DEVICE", "Phone Model", "Model"]),
-    "Operator": find_col(cols, ["Operatorname", "Operator", "Network Operator"]),
-}
-neighbour_cols = {
-    "Neighbour RSRP": find_col(cols, ["SecondCell_RSRP", "Neighbor_RSRP", "Neighbour_RSRP"]),
-    "Neighbour RSRQ": find_col(cols, ["SecondCell_RSRQ", "Neighbor_RSRQ", "Neighbour_RSRQ"]),
-    "Neighbour SINR": find_col(cols, ["SecondCell_SNR", "SecondCell_SINR", "Neighbor_SINR", "Neighbour_SINR"]),
-    "CSI RSRP": find_col(cols, ["CSI_RSRP"]),
-    "CSI RSRQ": find_col(cols, ["CSI_RSRQ"]),
-    "CSI SINR": find_col(cols, ["CSI_SNR", "CSI_SINR"]),
 }
 rf_candidates = {
     "RSRP": ["RSRP", "Level"],
@@ -298,7 +486,6 @@ for canonical, aliases in {
 with st.expander("Detected source columns", expanded=False):
     detect_rows = [{"Dashboard field": k, "Detected source column": v or "Not detected"} for k, v in mapping.items()]
     detect_rows += [{"Dashboard field": k, "Detected source column": rf_source_cols.get(k) or "Not detected"} for k in rf_candidates]
-    detect_rows += [{"Dashboard field": k, "Detected source column": v or "Not detected"} for k, v in neighbour_cols.items()]
     st.dataframe(pd.DataFrame(detect_rows), hide_index=True, use_container_width=True)
     st.caption("For G-Net/Gyokov files, Level is treated as RSRP, Qual as RSRQ, SNR as SINR and LTERSSI as RSSI.")
 
@@ -329,18 +516,24 @@ if df.empty:
 for canonical, source_col in rf_source_cols.items():
     if source_col:
         df[source_col] = numeric_series(df[source_col])
-for key in ["DL Throughput", "UL Throughput", "Ping", "Speed", "CQI"]:
+        # Gyokov uses -200 / -10000 in some fields as invalid or unavailable sentinels.
+        if canonical == "RSRP":
+            df.loc[df[source_col] <= -200, source_col] = np.nan
+        elif canonical in ("RSRQ", "SINR", "RSSI"):
+            df.loc[df[source_col] <= -200, source_col] = np.nan
+for key in ["DL Throughput", "UL Throughput", "Ping", "Speed"]:
     col = mapping.get(key)
-    if col:
-        df[col] = numeric_series(df[col])
-for col in neighbour_cols.values():
     if col:
         df[col] = numeric_series(df[col])
 
 # Create a parsed timestamp where possible
 time_col = mapping["Timestamp"]
 if time_col:
-    df["_parsed_time"] = pd.to_datetime(df[time_col], errors="coerce", dayfirst=True)
+    gyokov_time = pd.to_datetime(
+        df[time_col].astype(str), format="%Y.%m.%d_%H.%M.%S", errors="coerce"
+    )
+    generic_time = pd.to_datetime(df[time_col], errors="coerce", dayfirst=True)
+    df["_parsed_time"] = gyokov_time.fillna(generic_time)
 elif mapping["Date"] and mapping["Time"]:
     df["_parsed_time"] = pd.to_datetime(
         df[mapping["Date"]].astype(str) + " " + df[mapping["Time"]].astype(str),
@@ -357,7 +550,7 @@ st.sidebar.caption("Filters apply to the map, KPIs, charts and records.")
 filtered = df.copy()
 filter_fields = [
     ("PLMN", mapping["PLMN"], "flt_plmn"),
-    ("Technology", mapping["Technology"], "flt_tech"),
+    ("Technology", find_col(cols, ["NetworkTech", "Network Technology", "Technology", "Mode"]), "flt_tech"),
     ("Band", mapping["Band"], "flt_band"),
     ("Cell ID", mapping["Cell ID"], "flt_cell"),
     ("PCI", mapping["PCI"], "flt_pci"),
@@ -460,22 +653,17 @@ k4.metric("Average RSRQ", f"{avg_rsrq} dB" if avg_rsrq != "—" else "—")
 k5.metric("Average SINR", f"{avg_sinr} dB" if avg_sinr != "—" else "—")
 k6.metric("Detected cells", f"{unique_cells:,}" if unique_cells is not None else "—")
 
-k7, k8, k9, k10, k11, k12 = st.columns(6)
+k7, k8, k9, k10 = st.columns(4)
 k7.metric("Average RSSI", f"{avg_rssi} dBm" if avg_rssi != "—" else "—")
 k8.metric("GPS-valid records", f"{gps_count:,} ({gps_pct:.1f}%)")
 k9.metric("PLMNs detected", f"{unique_plmns:,}" if unique_plmns is not None else "—")
 k10.metric(f"Average {selected_param}", f"{filtered[selected_col].mean():.2f}")
-cqi_col = mapping.get("CQI")
-k11.metric("Average CQI", f"{numeric_series(filtered[cqi_col]).mean():.1f}" if cqi_col and numeric_series(filtered[cqi_col]).notna().any() else "—")
-event_col_for_kpi = mapping.get("Event")
-event_count_for_kpi = int(filtered[event_col_for_kpi].notna().sum()) if event_col_for_kpi else 0
-k12.metric("Event records", f"{event_count_for_kpi:,}" if event_col_for_kpi else "—")
 
 # ------------------------- tabs -------------------------
 
-tab_overview, tab_map, tab_analytics, tab_mobility, tab_records, tab_quality, tab_export = st.tabs([
+tab_overview, tab_map, tab_analytics, tab_mobility, tab_records, tab_export = st.tabs([
     "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics",
-    "🚗 Mobility", "📋 Measurements", "🧪 Data Quality", "⬇️ Export"
+    "🚗 Mobility", "📋 Measurements", "⬇️ Export"
 ])
 
 with tab_overview:
@@ -515,7 +703,7 @@ with tab_overview:
 
 with tab_map:
     st.markdown(f"#### {selected_param} geographic coverage")
-    st.caption("Point colors use fixed quality bands. Heatmap intensity represents a quality score, not a calibrated RF propagation prediction.")
+    st.caption("Point colours identify PCI/PSC values. If PCI/PSC is unavailable, markers fall back to RF-quality colours. Heatmap intensity represents a quality score, not a calibrated RF propagation prediction.")
     rf_map = make_map(
         filtered, lat_col, lon_col, selected_col, selected_param,
         cell_col=mapping["Cell ID"], pci_col=mapping["PCI"],
@@ -527,15 +715,31 @@ with tab_map:
                f"{filtered[lat_col].mean():.6f}, {filtered[lon_col].mean():.6f}")
     map_html = rf_map.get_root().render()
     components.html(map_html, height=700, scrolling=False)
-    st.markdown("**Map legend**")
-    legend_cols = st.columns(4)
-    for col, label, color in zip(legend_cols, ["Excellent", "Good", "Fair", "Poor"],
-                                 ["#16a34a", "#84cc16", "#f59e0b", "#dc2626"]):
-        col.markdown(
-            f"<div style='display:flex;align-items:center;gap:8px'>"
-            f"<span style='width:13px;height:13px;background:{color};border-radius:50%;display:inline-block'></span>"
-            f"{label}</div>", unsafe_allow_html=True
-        )
+    st.markdown("**Map legend — PCI / PSC colours**")
+    if mapping["PCI"] and mapping["PCI"] in filtered.columns:
+        pci_values = safe_unique(filtered[mapping["PCI"]])
+        legend_cols = st.columns(5)
+        for index, pci_value in enumerate(pci_values):
+            col = legend_cols[index % len(legend_cols)]
+            color = pci_color(pci_value)
+            col.markdown(
+                f"<div style='display:flex;align-items:center;gap:7px;margin:3px 0'>"
+                f"<span style='width:13px;height:13px;background:{color};border:1px solid #333;"
+                f"border-radius:50%;display:inline-block;flex-shrink:0'></span>"
+                f"PCI {html.escape(str(pci_value))}</div>", unsafe_allow_html=True
+            )
+        if not pci_values:
+            st.caption("No PCI/PSC values available in the filtered records.")
+    else:
+        st.caption("PCI/PSC column not detected. Markers are coloured by RF quality instead.")
+        legend_cols = st.columns(4)
+        for col, label, color in zip(legend_cols, ["Excellent", "Good", "Fair", "Poor"],
+                                     ["#16a34a", "#84cc16", "#f59e0b", "#dc2626"]):
+            col.markdown(
+                f"<div style='display:flex;align-items:center;gap:8px'>"
+                f"<span style='width:13px;height:13px;background:{color};border-radius:50%;display:inline-block'></span>"
+                f"{label}</div>", unsafe_allow_html=True
+            )
 
 with tab_analytics:
     st.markdown("#### RF parameter statistics")
@@ -553,28 +757,6 @@ with tab_analytics:
             })
     if stat_rows:
         st.dataframe(pd.DataFrame(stat_rows), hide_index=True, use_container_width=True)
-
-    if mapping.get("CQI"):
-        cqi_values = numeric_series(filtered[mapping["CQI"]]).dropna()
-        if not cqi_values.empty:
-            cq1, cq2, cq3 = st.columns(3)
-            cq1.metric("Average CQI", f"{cqi_values.mean():.2f}")
-            cq2.metric("Minimum CQI", f"{cqi_values.min():.0f}")
-            cq3.metric("Maximum CQI", f"{cqi_values.max():.0f}")
-
-    neighbour_stats = []
-    for label, col in neighbour_cols.items():
-        if col:
-            vals = numeric_series(filtered[col]).dropna()
-            if not vals.empty:
-                neighbour_stats.append({
-                    "Neighbour / CSI field": label, "Source column": col,
-                    "Samples": len(vals), "Average": round(vals.mean(), 2),
-                    "Minimum": round(vals.min(), 2), "Maximum": round(vals.max(), 2)
-                })
-    if neighbour_stats:
-        st.markdown("#### Neighbour-cell and CSI measurements")
-        st.dataframe(pd.DataFrame(neighbour_stats), hide_index=True, use_container_width=True)
 
     chart_left, chart_right = st.columns(2)
     with chart_left:
@@ -607,30 +789,12 @@ with tab_analytics:
         else:
             st.info("At least two RF parameters with numeric samples are required for correlation.")
 
-    perf_cols = [mapping.get(label) for label in ["DL Throughput", "UL Throughput", "Ping", "Speed"]]
-    perf_labels = ["DL Throughput", "UL Throughput", "Ping", "Speed"]
-    perf_metrics = []
-    for label, col in zip(perf_labels, perf_cols):
+    for label in ["DL Throughput", "UL Throughput", "Ping"]:
+        col = mapping.get(label)
         if col:
             vals = numeric_series(filtered[col]).dropna()
             if not vals.empty:
-                perf_metrics.append((label, vals))
-    if perf_metrics:
-        st.markdown("#### Drive-test performance indicators")
-        metric_columns = st.columns(len(perf_metrics))
-        for metric_column, (label, vals) in zip(metric_columns, perf_metrics):
-            metric_column.metric(f"Average {label}", f"{vals.mean():.2f}")
-        if filtered["_parsed_time"].notna().any():
-            perf_plot = filtered.sort_values("_parsed_time").copy()
-            selected_perf = st.selectbox(
-                "Performance trend", [label for label, _ in perf_metrics],
-                key="performance_trend_select"
-            )
-            selected_perf_col = mapping[selected_perf]
-            perf_plot[selected_perf_col] = numeric_series(perf_plot[selected_perf_col])
-            perf_plot = perf_plot.dropna(subset=["_parsed_time", selected_perf_col])
-            if not perf_plot.empty:
-                st.line_chart(perf_plot.set_index("_parsed_time")[[selected_perf_col]])
+                st.metric(f"Average {label}", f"{vals.mean():.2f}")
 
 with tab_mobility:
     st.markdown("#### Cell distribution and mobility indicators")
@@ -647,27 +811,10 @@ with tab_mobility:
     m3.metric("Rows with timestamp", f"{filtered['_parsed_time'].notna().sum():,}")
 
     if cell_col:
-        st.markdown("**Serving-cell summary**")
-        cell_work = filtered.copy()
-        cell_work["_cell_label"] = cell_work[cell_col].astype(str)
-        agg_spec = {"Measurements": ("_cell_label", "size")}
-        if rf_source_cols.get("RSRP"):
-            agg_spec["Average RSRP"] = (rf_source_cols["RSRP"], "mean")
-            agg_spec["Minimum RSRP"] = (rf_source_cols["RSRP"], "min")
-        if rf_source_cols.get("SINR"):
-            agg_spec["Average SINR"] = (rf_source_cols["SINR"], "mean")
-        if mapping.get("PCI"):
-            agg_spec["PCI"] = (mapping["PCI"], "first")
-        if mapping.get("Band"):
-            agg_spec["Band"] = (mapping["Band"], "first")
-        cell_summary = cell_work.groupby("_cell_label", dropna=False).agg(**agg_spec).reset_index()
-        cell_summary = cell_summary.rename(columns={"_cell_label": "Cell ID"})
-        st.dataframe(cell_summary.sort_values("Measurements", ascending=False),
-                     hide_index=True, use_container_width=True)
+        cell_counts = filtered[cell_col].astype(str).value_counts().head(20)
         st.markdown("**Top serving cells by measurement count**")
-        st.bar_chart(cell_summary.set_index("Cell ID")["Measurements"].head(20))
+        st.bar_chart(cell_counts)
     else:
-        cell_summary = pd.DataFrame()
         st.info("Cell ID was not detected; cell-wise analysis is unavailable.")
 
     if event_col:
@@ -692,11 +839,8 @@ with tab_records:
         col = rf_source_cols[name]
         if col and col not in display_cols:
             display_cols.append(col)
-    for key in ["CQI", "DL Throughput", "UL Throughput", "Ping", "Event", "Technology", "Device"]:
+    for key in ["DL Throughput", "UL Throughput", "Ping", "Event"]:
         col = mapping.get(key)
-        if col and col not in display_cols:
-            display_cols.append(col)
-    for label, col in neighbour_cols.items():
         if col and col not in display_cols:
             display_cols.append(col)
     if not display_cols:
@@ -710,45 +854,6 @@ with tab_records:
         records_view = records_view[mask]
     st.caption(f"Showing {len(records_view):,} records after filters and search.")
     st.dataframe(records_view, use_container_width=True, hide_index=True, height=520)
-
-with tab_quality:
-    st.markdown("#### Input data quality assessment")
-    quality_rows = []
-    for column in raw_df.columns:
-        missing = int(raw_df[column].isna().sum())
-        quality_rows.append({
-            "Column": column,
-            "Missing values": missing,
-            "Missing %": round(missing / len(raw_df) * 100, 2) if len(raw_df) else 0,
-            "Unique values": int(raw_df[column].nunique(dropna=True)),
-            "Data type": str(raw_df[column].dtype)
-        })
-    quality_table = pd.DataFrame(quality_rows).sort_values("Missing %", ascending=False)
-    duplicate_count = int(raw_df.duplicated().sum())
-    invalid_gps_count = int(len(raw_df) - gps_count)
-    q1, q2, q3, q4 = st.columns(4)
-    q1.metric("Total source rows", f"{len(raw_df):,}")
-    q2.metric("Duplicate full rows", f"{duplicate_count:,}")
-    q3.metric("Invalid / missing GPS", f"{invalid_gps_count:,}")
-    q4.metric("GPS validity", f"{gps_pct:.1f}%")
-    st.markdown("**Column completeness**")
-    st.dataframe(quality_table, hide_index=True, use_container_width=True, height=420)
-
-    st.markdown("**RF parameter availability**")
-    rf_quality_rows = []
-    for name, col in rf_source_cols.items():
-        if col:
-            valid_count = int(numeric_series(raw_df[col]).notna().sum())
-            rf_quality_rows.append({
-                "RF parameter": name, "Source column": col,
-                "Valid numeric samples": valid_count,
-                "Missing / non-numeric": len(raw_df) - valid_count,
-                "Completeness %": round(valid_count / len(raw_df) * 100, 2)
-            })
-    if rf_quality_rows:
-        st.dataframe(pd.DataFrame(rf_quality_rows), hide_index=True, use_container_width=True)
-
-    st.caption("Duplicate count checks exact duplicate rows. GPS validity checks numeric latitude/longitude within geographic coordinate limits. These checks do not certify the accuracy of the device GPS.")
 
 with tab_export:
     st.markdown("#### Export filtered results")
@@ -774,21 +879,11 @@ with tab_export:
         file_name="private_5g_rf_filtered.csv", mime="text/csv",
         use_container_width=True
     )
-    export_sheets = {
-        "Filtered Measurements": export_df,
-        "RF KPI Summary": summary_df,
-    }
-    if cell_col and not cell_summary.empty:
-        export_sheets["Cell Summary"] = cell_summary
-    if event_col:
-        event_export = filtered[event_col].fillna("Blank").astype(str).value_counts().rename_axis("Event").reset_index(name="Records")
-        export_sheets["Event Summary"] = event_export
-    export_sheets["Data Quality"] = quality_table
     try:
-        xlsx_bytes = make_excel(export_sheets)
+        xlsx_bytes = make_excel(export_df, summary_df)
         st.download_button(
-            "⬇️ Download multi-sheet Excel report",
-            data=xlsx_bytes, file_name="private_5g_rf_analytics_report.xlsx",
+            "⬇️ Download Excel report (measurements + KPI summary)",
+            data=xlsx_bytes, file_name="private_5g_rf_report.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
