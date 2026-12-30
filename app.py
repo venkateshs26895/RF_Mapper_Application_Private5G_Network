@@ -29,7 +29,7 @@ except ImportError:
 # ============================================================
 
 st.set_page_config(
-    page_title="5G Private Network RF Mapper",
+    page_title="Private 5G Drive Test Analyzer",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -41,8 +41,12 @@ st.markdown("""
 .stApp { background: #07111f; color: #e6edf7; }
 [data-testid="stAppViewContainer"] { background: linear-gradient(135deg,#07111f 0%,#0b1728 55%,#0a1422 100%); }
 [data-testid="stHeader"] { background: rgba(7,17,31,.88); }
-.block-container {padding-top: 1.15rem; padding-bottom: 2.2rem; max-width: 1600px;}
-[data-testid="stSidebar"] { background: #0b192b; border-right: 1px solid #1d3551; min-width: 285px; max-width: 330px; }
+.block-container {padding-top: .7rem; padding-bottom: 1.5rem; max-width: 1900px;}
+[data-testid="stSidebar"] { background: #091727; border-right: 1px solid #29435d; min-width: 285px; max-width: 330px; }
+[data-testid="stVerticalBlockBorderWrapper"] { background: #0b1b2d; border-color: #29435d; border-radius: 8px; }
+[data-testid="stHorizontalBlock"] { gap: .75rem; }
+[data-testid="stMetric"] { border-radius: 6px; box-shadow: none; }
+[data-testid="stTabs"] { background: #0a1929; padding: 5px 8px 0; border: 1px solid #203a54; border-radius: 7px; }
 [data-testid="stMetric"] { background: linear-gradient(145deg,#10243a,#0d1d30); border: 1px solid #23415f; padding: 13px 15px; border-radius: 13px; box-shadow: 0 5px 18px rgba(0,0,0,.16); }
 [data-testid="stMetricLabel"] { color: #9eb4cc; font-size: .78rem; }
 [data-testid="stMetricValue"] { color: #f1f6fc; font-size: 1.55rem; }
@@ -76,8 +80,8 @@ plt.rcParams.update({
 
 head_a, head_b = st.columns([3, 1])
 with head_a:
-    st.title("📡 5G Private Network RF Mapper")
-    st.caption("Drive-test coverage • RF quality • Cell analysis • Mobility • Export")
+    st.title("📡 Private 5G Drive Test Analyzer")
+    st.caption("Nemo Analyze-inspired engineering workspace • Map • RF measurements • Events • Cell analysis")
 with head_b:
     st.markdown("<div style='text-align:right;padding-top:18px;color:#58d2a3;font-weight:700'>● LOCAL ANALYTICS</div><div style='text-align:right;color:#8fa7bf;font-size:12px'>Private 5G engineering edition</div>", unsafe_allow_html=True)
 st.caption("Additional engineering modules: 5G NR • QoS • Neighbour / PCI • Session comparison • Data quality")
@@ -1064,11 +1068,112 @@ throughput_summary_df = pd.DataFrame(traffic_rows)
 
 # ------------------------- tabs -------------------------
 
-tab_overview, tab_map, tab_analytics, tab_mobility, tab_cell_compare, tab_records, tab_export, tab_nr, tab_qos, tab_neighbour, tab_sessions, tab_quality, tab_guide = st.tabs([
-    "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics", "🚗 Mobility",
+tab_workspace, tab_overview, tab_map, tab_analytics, tab_mobility, tab_cell_compare, tab_records, tab_export, tab_nr, tab_qos, tab_neighbour, tab_sessions, tab_quality, tab_guide = st.tabs([
+    "🖥️ Drive Test Workspace", "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics", "🚗 Mobility",
     "📡 Cell-wise RF Comparison", "📋 Measurements", "⬇️ Export",
     "5G NR", "QoS", "Neighbour / PCI", "Session Compare", "Data Quality", "Quick Guide"
 ])
+
+
+with tab_workspace:
+    st.markdown("### Drive-test session workspace")
+    status_left, status_mid, status_right = st.columns([1.2, 1, 1])
+    status_left.markdown("**SESSION:** Imported drive-test log")
+    status_mid.markdown(f"**RECORDS:** {len(filtered):,} selected / {len(raw_df):,} total")
+    status_right.markdown(f"**RF VIEW:** {selected_param}")
+
+    # Compact engineering KPI ribbon.
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("RSRP", f"{avg_rsrp} dBm" if avg_rsrp != "—" else "—")
+    m2.metric("RSRQ", f"{avg_rsrq} dB" if avg_rsrq != "—" else "—")
+    m3.metric("SINR", f"{avg_sinr} dB" if avg_sinr != "—" else "—")
+    m4.metric("RSSI", f"{avg_rssi} dBm" if avg_rssi != "—" else "—")
+    m5.metric("Detected cells", f"{unique_cells:,}" if unique_cells is not None else "—")
+    m6.metric("GPS records", f"{gps_count:,}")
+
+    map_panel, cell_panel = st.columns([2.15, 1], gap="small")
+    with map_panel:
+        with st.container(border=True):
+            st.markdown("**MAP WINDOW — DRIVE ROUTE / RF COVERAGE**")
+            if lat_col and lon_col and filtered[[lat_col, lon_col]].dropna().shape[0] > 0:
+                workspace_map = make_map(
+                    filtered, lat_col, lon_col, selected_col, selected_param,
+                    cell_col=mapping["Cell ID"], pci_col=mapping["PCI"],
+                    band_col=mapping["Band"], plmn_col=mapping["PLMN"],
+                    time_col="_parsed_time", show_heat=show_heat,
+                    show_points=show_points, show_route=show_route
+                )
+                components.html(workspace_map.get_root().render(), height=570, scrolling=False)
+            else:
+                st.warning("GPS coordinates are not available in the selected measurements.")
+            st.caption("Map layers are controlled from the sidebar. Point colours represent PCI / PSC where available.")
+
+    with cell_panel:
+        with st.container(border=True):
+            st.markdown("**SERVING CELL / NETWORK**")
+            identity_fields = ["PLMN", "Cell ID", "PCI", "TAC", "Band", "ARFCN"]
+            for field in identity_fields:
+                source_col = mapping.get(field)
+                vals = safe_unique(filtered[source_col]) if source_col and source_col in filtered else []
+                st.markdown(f"**{field}:** {', '.join(vals[:4]) if vals else 'Not available'}")
+            st.divider()
+            st.markdown("**NEIGHBOUR / DETECTED CELLS**")
+            if not cell_summary.empty:
+                st.dataframe(cell_summary.drop(columns=["_detected_cell_key"], errors="ignore").head(12), hide_index=True, use_container_width=True, height=230)
+            else:
+                st.caption("No cell identity data detected in this log.")
+            st.divider()
+            st.markdown("**SESSION DETAILS**")
+            st.caption(f"Source records: {len(raw_df):,}")
+            st.caption(f"Filtered records: {len(filtered):,}")
+            st.caption(f"GPS validity: {gps_pct:.1f}%")
+
+    chart_panel, event_panel = st.columns([2.15, 1], gap="small")
+    with chart_panel:
+        with st.container(border=True):
+            st.markdown("**MEASUREMENT WINDOWS — RF TREND**")
+            trend_cols = [name for name in ["RSRP", "RSRQ", "SINR"] if rf_source_cols.get(name)]
+            if mapping["Timestamp"] and trend_cols:
+                trend = filtered.copy()
+                trend["_workspace_time"] = pd.to_datetime(trend["_parsed_time"], errors="coerce")
+                trend = trend.dropna(subset=["_workspace_time"]).sort_values("_workspace_time")
+                if not trend.empty:
+                    if len(trend) > 1800:
+                        trend = trend.iloc[np.linspace(0, len(trend)-1, 1800).astype(int)]
+                    fig, ax = plt.subplots(figsize=(12, 3.3))
+                    for metric in trend_cols:
+                        col_name = rf_source_cols[metric]
+                        vals = numeric_series(trend[col_name])
+                        ax.plot(trend["_workspace_time"], vals, label=metric, linewidth=1.15)
+                    ax.set_xlabel("Measurement time")
+                    ax.set_ylabel("RF level (dBm / dB)")
+                    ax.grid(True, alpha=.22)
+                    ax.legend(loc="upper right", ncol=3, frameon=False)
+                    fig.autofmt_xdate()
+                    st.pyplot(fig, use_container_width=True)
+                    plt.close(fig)
+                else:
+                    st.info("Timestamp values could not be parsed for the RF trend chart.")
+            else:
+                st.info("Timestamp and RF measurement columns are required for synchronized trend charts.")
+            st.caption("Charts are generated from recorded measurements; no missing RF samples are interpolated.")
+
+    with event_panel:
+        with st.container(border=True):
+            st.markdown("**EVENT / MOBILITY LOG**")
+            event_col = mapping.get("Event")
+            if event_col and event_col in filtered.columns:
+                event_rows = filtered[filtered[event_col].notna()][[c for c in ["_parsed_time", event_col, mapping.get("PCI"), mapping.get("Cell ID")] if c and c in filtered.columns]].copy()
+                st.dataframe(event_rows.tail(15), hide_index=True, use_container_width=True, height=245)
+                if event_rows.empty:
+                    st.caption("No event records found in the selected log.")
+            else:
+                st.caption("No event column detected. Handover and mobility events will appear here when included in the source log.")
+
+    with st.container(border=True):
+        st.markdown("**MEASUREMENT RECORDS — LATEST SAMPLES**")
+        display_cols = [c for c in ["_parsed_time", mapping.get("Latitude"), mapping.get("Longitude"), mapping.get("PLMN"), mapping.get("Band"), mapping.get("PCI"), mapping.get("Cell ID"), rf_source_cols.get("RSRP"), rf_source_cols.get("RSRQ"), rf_source_cols.get("SINR"), mapping.get("Speed"), mapping.get("Event")] if c and c in filtered.columns]
+        st.dataframe(filtered[display_cols].tail(30), hide_index=True, use_container_width=True, height=260)
 
 with tab_overview:
     st.info("Start here: upload a Gyokov TXT, CSV or Excel drive-test file. Use the sidebar filters to narrow the network, cell, PCI, band or date. The other tabs update from the selected dataset and filters.")
