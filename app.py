@@ -29,7 +29,7 @@ except ImportError:
 # ============================================================
 
 st.set_page_config(
-    page_title="5G Private Network RF Analytics",
+    page_title="5G Private Network RF Mapper",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -37,20 +37,50 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-.block-container {padding-top: 1.2rem; padding-bottom: 2rem;}
-[data-testid="stMetric"] {
-    background: #f6f8fb; border: 1px solid #e5eaf1;
-    padding: 12px 14px; border-radius: 10px;
-}
-[data-testid="stMetricLabel"] {font-size: 0.82rem;}
-[data-testid="stMetricValue"] {font-size: 1.55rem;}
-section[data-testid="stSidebar"] {min-width: 285px; max-width: 330px;}
-div[data-testid="stTabs"] button {font-weight: 600;}
+:root { color-scheme: dark; }
+.stApp { background: #07111f; color: #e6edf7; }
+[data-testid="stAppViewContainer"] { background: linear-gradient(135deg,#07111f 0%,#0b1728 55%,#0a1422 100%); }
+[data-testid="stHeader"] { background: rgba(7,17,31,.88); }
+.block-container {padding-top: 1.15rem; padding-bottom: 2.2rem; max-width: 1600px;}
+[data-testid="stSidebar"] { background: #0b192b; border-right: 1px solid #1d3551; min-width: 285px; max-width: 330px; }
+[data-testid="stMetric"] { background: linear-gradient(145deg,#10243a,#0d1d30); border: 1px solid #23415f; padding: 13px 15px; border-radius: 13px; box-shadow: 0 5px 18px rgba(0,0,0,.16); }
+[data-testid="stMetricLabel"] { color: #9eb4cc; font-size: .78rem; }
+[data-testid="stMetricValue"] { color: #f1f6fc; font-size: 1.55rem; }
+[data-testid="stMetricDelta"] { font-size: .75rem; }
+[data-testid="stTabs"] button { color: #b7c8da; font-weight: 650; }
+[data-testid="stTabs"] button[aria-selected="true"] { color: #63c7ff; border-bottom-color: #28a9ed; }
+[data-testid="stExpander"] { background: #0d1d30; border: 1px solid #1e3854; border-radius: 12px; }
+[data-testid="stDataFrame"] { border: 1px solid #1e3854; border-radius: 10px; }
+[data-testid="stAlert"] { border-radius: 10px; }
+.stButton>button, .stDownloadButton>button { border-radius: 9px; border: 1px solid #2d5c82; background: #123451; color: #eaf6ff; }
+.stButton>button:hover, .stDownloadButton>button:hover { border-color: #45bfff; color: white; }
+h1,h2,h3,h4 { color: #f0f6ff !important; }
+p, label, .stMarkdown { color: #d4e0ed; }
+small, [data-testid="stCaptionContainer"] { color: #8fa7bf !important; }
+hr { border-color: #1e3854; }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("📡 5G Private Network RF Mapper")
-st.caption("Drive-test coverage • RF quality • Cell analysis • Mobility • Export")
+# Keep Matplotlib charts visually consistent with the dark application shell.
+plt.rcParams.update({
+    "figure.facecolor": "#0d1d30",
+    "axes.facecolor": "#0d1d30",
+    "axes.edgecolor": "#45617d",
+    "axes.labelcolor": "#d4e0ed",
+    "xtick.color": "#b7c8da",
+    "ytick.color": "#b7c8da",
+    "text.color": "#e6edf7",
+    "grid.color": "#29435d",
+    "savefig.facecolor": "#0d1d30",
+})
+
+head_a, head_b = st.columns([3, 1])
+with head_a:
+    st.title("📡 5G Private Network RF Mapper")
+    st.caption("Drive-test coverage • RF quality • Cell analysis • Mobility • Export")
+with head_b:
+    st.markdown("<div style='text-align:right;padding-top:18px;color:#58d2a3;font-weight:700'>● LOCAL ANALYTICS</div><div style='text-align:right;color:#8fa7bf;font-size:12px'>Private 5G engineering edition</div>", unsafe_allow_html=True)
+st.caption("Additional engineering modules: 5G NR • QoS • Neighbour / PCI • Session comparison • Data quality")
 
 
 # ------------------------- helpers -------------------------
@@ -169,13 +199,33 @@ def build_detected_cell_key(frame, identity_cols):
     return keys.where(valid, pd.NA)
 
 
-def make_excel(dataframe, summary, cell_summary=None):
+def make_excel(dataframe, summary, cell_summary=None, quality_summary=None,
+               data_quality=None, throughput_summary=None):
+    """Create a multi-sheet engineering workbook with readable formatting."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         dataframe.to_excel(writer, sheet_name="Filtered Measurements", index=False)
         summary.to_excel(writer, sheet_name="KPI Summary", index=False)
         if cell_summary is not None and not cell_summary.empty:
             cell_summary.to_excel(writer, sheet_name="Cell Summary", index=False)
+        if quality_summary is not None and not quality_summary.empty:
+            quality_summary.to_excel(writer, sheet_name="RF Quality Split", index=False)
+        if data_quality is not None and not data_quality.empty:
+            data_quality.to_excel(writer, sheet_name="Data Quality", index=False)
+        if throughput_summary is not None and not throughput_summary.empty:
+            throughput_summary.to_excel(writer, sheet_name="Traffic KPIs", index=False)
+        for ws in writer.book.worksheets:
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            for cells in ws.columns:
+                letter = cells[0].column_letter
+                width = min(42, max(12, max(len(str(c.value or "")) for c in cells) + 2))
+                ws.column_dimensions[letter].width = width
+            for cell in ws[1]:
+                cell.font = cell.font.copy(bold=True, color="FFFFFF")
+                cell.fill = __import__("openpyxl").styles.PatternFill(
+                    fill_type="solid", fgColor="17365D"
+                )
     output.seek(0)
     return output.getvalue()
 
@@ -587,12 +637,39 @@ mapping = {
     "Event": find_col(cols, ["Event", "EVENT", "Details", "EVENT_DETAILS"]),
     "DL Throughput": find_col(cols, ["DL bitrate", "DL_bitrate", "DL Throughput", "Download"]),
     "UL Throughput": find_col(cols, ["UL bitrate", "UL_bitrate", "UL Throughput", "Upload"]),
-    "Ping": find_col(cols, ["Ping", "PING", "Ping_ms", "Latency"]),
+    "Ping": find_col(cols, ["Ping", "PING", "Ping_ms", "Latency", "RTT"]),
+    "Jitter": find_col(cols, ["Jitter", "Jitter_ms", "Ping Jitter"]),
+    "Packet Loss": find_col(cols, ["Packet Loss", "PacketLoss", "Packet_Loss", "Loss %", "PacketLossPercent"]),
 }
 
 technology_col = find_col(
     cols, ["NetworkTech", "Network Technology", "Technology", "Mode"]
 )
+
+# Optional 5G NR / protocol / radio scheduler fields. These remain optional:
+# the app only analyses them when the source log actually contains them.
+advanced_aliases = {
+    "SS-RSRP": ["SS-RSRP", "SSRSRP", "SS RSRP", "NR SS-RSRP"],
+    "SS-RSRQ": ["SS-RSRQ", "SSRSRQ", "SS RSRQ", "NR SS-RSRQ"],
+    "SS-SINR": ["SS-SINR", "SSSINR", "SS SINR", "NR SS-SINR"],
+    "CSI-RSRP": ["CSI-RSRP", "CSI RSRP"],
+    "CSI-RSRQ": ["CSI-RSRQ", "CSI RSRQ"],
+    "CSI-SINR": ["CSI-SINR", "CSI SINR"],
+    "MCS": ["MCS", "DL MCS", "UL MCS", "PDSCH MCS", "PUSCH MCS"],
+    "CQI": ["CQI", "Wideband CQI", "WB CQI"],
+    "RI": ["RI", "Rank Indicator", "Rank"],
+    "Modulation": ["Modulation", "QAM", "DL Modulation", "UL Modulation"],
+    "Bandwidth": ["Bandwidth", "Channel Bandwidth", "NR Bandwidth"],
+    "NR PCI": ["NR PCI", "NR-PCI", "Physical Cell ID NR"],
+    "NR ARFCN": ["NR ARFCN", "NR-ARFCN", "NRARFCN", "NR EARFCN"],
+    "gNB ID": ["gNB ID", "gNodeB ID", "gNBID"],
+    "NCI": ["NCI", "NR Cell Identity", "NR Cell ID"],
+    "TDD Pattern": ["TDD Pattern", "UL DL Pattern"],
+    "SSB Index": ["SSB Index", "SSB Beam Index", "Beam Index", "SSB_ID"],
+    "CA Status": ["CA Status", "Carrier Aggregation", "CA", "SCell Status"],
+    "Secondary Cell": ["Secondary Cell", "SCell", "SecondCell_PCI", "SCell PCI"],
+}
+advanced_cols = {name: find_col(cols, aliases) for name, aliases in advanced_aliases.items()}
 
 rf_candidates = {
     "RSRP": ["RSRP", "Level"],
@@ -689,9 +766,12 @@ for canonical, source_col in rf_source_cols.items():
         if canonical in ("RSRP", "RSRQ", "SINR", "RSSI"):
             df.loc[df[source_col] <= -200, source_col] = np.nan
 
-for key in ["DL Throughput", "UL Throughput", "Ping", "Speed"]:
+for key in ["DL Throughput", "UL Throughput", "Ping", "Jitter", "Packet Loss", "Speed"]:
     col = mapping.get(key)
     if col:
+        df[col] = numeric_series(df[col])
+for key, col in advanced_cols.items():
+    if col and key not in ["Modulation", "CA Status", "Secondary Cell", "TDD Pattern"]:
         df[col] = numeric_series(df[col])
 
 time_col = mapping["Timestamp"]
@@ -793,6 +873,10 @@ if filtered["_parsed_time"].notna().any():
             | comparison_filtered["_parsed_time"].between(start_dt, end_dt)
         ]
 
+# Keep a clean engineering dataset for KPI calculations. Display-only RF quality
+# and numeric range filters must not bias averages of the other RF parameters.
+analysis_filtered = filtered.copy()
+
 st.sidebar.markdown("---")
 st.sidebar.subheader("📈 RF Parameter")
 selected_param = st.sidebar.selectbox(
@@ -860,17 +944,17 @@ st.markdown("### Network performance overview")
 total_rows = len(raw_df)
 mapped_rows = len(filtered)
 
-avg_rsrp = metric_value(filtered, rf_source_cols.get("RSRP"), "mean")
-avg_rsrq = metric_value(filtered, rf_source_cols.get("RSRQ"), "mean")
-avg_sinr = metric_value(filtered, rf_source_cols.get("SINR"), "mean")
-avg_rssi = metric_value(filtered, rf_source_cols.get("RSSI"), "mean")
+avg_rsrp = metric_value(analysis_filtered, rf_source_cols.get("RSRP"), "mean")
+avg_rsrq = metric_value(analysis_filtered, rf_source_cols.get("RSRQ"), "mean")
+avg_sinr = metric_value(analysis_filtered, rf_source_cols.get("SINR"), "mean")
+avg_rssi = metric_value(analysis_filtered, rf_source_cols.get("RSSI"), "mean")
 
 unique_cells = (
-    filtered["_detected_cell_key"].nunique()
+    analysis_filtered["_detected_cell_key"].nunique()
     if cell_identity_cols else None
 )
 unique_plmns = (
-    filtered[mapping["PLMN"]].nunique()
+    analysis_filtered[mapping["PLMN"]].nunique()
     if mapping["PLMN"] else None
 )
 gps_pct = (gps_count / total_rows * 100) if total_rows else 0
@@ -895,7 +979,7 @@ k9.metric(
 )
 k10.metric(
     f"Average {selected_param}",
-    f"{filtered[selected_col].mean():.2f}"
+    metric_value(analysis_filtered, selected_col)
 )
 
 
@@ -935,14 +1019,59 @@ if cell_identity_cols:
         )
 
 
+# Build report datasets once, using the network/date-filtered dataset.
+quality_summary = pd.DataFrame()
+if selected_col in analysis_filtered.columns:
+    q = numeric_series(analysis_filtered[selected_col]).dropna().apply(
+        lambda value: rf_quality(value, selected_param)
+    ).value_counts()
+    order = ["Excellent", "Good", "Fair", "Poor"]
+    q = q.reindex(order, fill_value=0)
+    q_total = int(q.sum())
+    quality_summary = pd.DataFrame({
+        "Quality": order, "Samples": q.values,
+        "Percentage": [round(v / q_total * 100, 2) if q_total else 0 for v in q.values]
+    })
+
+data_quality_rows = [
+    {"Check": "Source records", "Count": int(len(raw_df)), "Percentage": 100.0},
+    {"Check": "Valid GPS records", "Count": int(gps_count),
+     "Percentage": round(gps_count / len(raw_df) * 100, 2) if len(raw_df) else 0},
+    {"Check": "Rows after network/date filters", "Count": int(len(analysis_filtered)),
+     "Percentage": round(len(analysis_filtered) / len(raw_df) * 100, 2) if len(raw_df) else 0},
+    {"Check": f"Valid {selected_param} records", "Count": int(numeric_series(analysis_filtered[selected_col]).notna().sum()),
+     "Percentage": round(numeric_series(analysis_filtered[selected_col]).notna().mean() * 100, 2) if len(analysis_filtered) else 0},
+    {"Check": "Rows with timestamp", "Count": int(analysis_filtered["_parsed_time"].notna().sum()),
+     "Percentage": round(analysis_filtered["_parsed_time"].notna().mean() * 100, 2) if len(analysis_filtered) else 0},
+]
+data_quality_df = pd.DataFrame(data_quality_rows)
+
+traffic_rows = []
+for traffic_name in ["DL Throughput", "UL Throughput", "Ping", "Speed"]:
+    traffic_col = mapping.get(traffic_name)
+    if traffic_col and traffic_col in analysis_filtered.columns:
+        values = numeric_series(analysis_filtered[traffic_col]).dropna()
+        if not values.empty:
+            traffic_rows.append({
+                "Metric": traffic_name, "Samples": int(len(values)),
+                "Average": round(values.mean(), 3),
+                "Minimum": round(values.min(), 3),
+                "Maximum": round(values.max(), 3),
+                "Median": round(values.median(), 3),
+                "Source column": traffic_col,
+            })
+throughput_summary_df = pd.DataFrame(traffic_rows)
+
 # ------------------------- tabs -------------------------
 
-tab_overview, tab_map, tab_analytics, tab_mobility, tab_cell_compare, tab_records, tab_export = st.tabs([
-    "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics",
-    "🚗 Mobility", "📡 Cell-wise RF Comparison", "📋 Measurements", "⬇️ Export"
+tab_overview, tab_map, tab_analytics, tab_mobility, tab_cell_compare, tab_records, tab_export, tab_nr, tab_qos, tab_neighbour, tab_sessions, tab_quality, tab_guide = st.tabs([
+    "📊 Overview", "🗺️ RF Coverage Map", "📈 RF Analytics", "🚗 Mobility",
+    "📡 Cell-wise RF Comparison", "📋 Measurements", "⬇️ Export",
+    "5G NR", "QoS", "Neighbour / PCI", "Session Compare", "Data Quality", "Quick Guide"
 ])
 
 with tab_overview:
+    st.info("Start here: upload a Gyokov TXT, CSV or Excel drive-test file. Use the sidebar filters to narrow the network, cell, PCI, band or date. The other tabs update from the selected dataset and filters.")
     left, right = st.columns([1.25, 1])
     with left:
         st.markdown("#### Selected RF parameter distribution")
@@ -964,13 +1093,13 @@ with tab_overview:
             .value_counts()
         )
         quality_order = ["Excellent", "Good", "Fair", "Poor"]
-        quality_counts = quality_counts.reindex(
-            quality_order, fill_value=0
-        )
+        quality_counts = quality_counts.reindex(quality_order, fill_value=0)
+        q_total = int(quality_counts.sum())
         st.dataframe(
             pd.DataFrame({
                 "Quality": quality_counts.index,
-                "Records": quality_counts.values
+                "Records": quality_counts.values,
+                "Share (%)": [round(v / q_total * 100, 1) if q_total else 0 for v in quality_counts.values]
             }),
             hide_index=True, use_container_width=True
         )
@@ -1080,7 +1209,7 @@ with tab_analytics:
     stat_rows = []
     for name in available_rf:
         col = rf_source_cols[name]
-        vals = numeric_series(filtered[col]).dropna()
+        vals = numeric_series(analysis_filtered[col]).dropna()
         if not vals.empty:
             stat_rows.append({
                 "Parameter": name,
@@ -1121,7 +1250,7 @@ with tab_analytics:
             rf_source_cols[p] for p in available_rf
             if rf_source_cols[p]
         ]
-        corr_df = filtered[corr_cols].apply(numeric_series).dropna(how="all")
+        corr_df = analysis_filtered[corr_cols].apply(numeric_series).dropna(how="all")
         if len(corr_cols) >= 2 and len(corr_df) >= 2:
             corr = corr_df.corr()
             fig, ax = plt.subplots(figsize=(7, 3.5))
@@ -1149,12 +1278,23 @@ with tab_analytics:
                 "are required for correlation."
             )
 
-    for label in ["DL Throughput", "UL Throughput", "Ping"]:
-        col = mapping.get(label)
-        if col:
-            vals = numeric_series(filtered[col]).dropna()
-            if not vals.empty:
-                st.metric(f"Average {label}", f"{vals.mean():.2f}")
+    st.markdown("#### Traffic and latency KPIs")
+    if not throughput_summary_df.empty:
+        st.dataframe(throughput_summary_df, hide_index=True, use_container_width=True)
+        dl_col, ul_col, ping_col = (mapping.get("DL Throughput"),
+                                    mapping.get("UL Throughput"),
+                                    mapping.get("Ping"))
+        rf_for_corr = rf_source_cols.get("RSRP") or selected_col
+        for label, traffic_col in [("DL Throughput", dl_col), ("UL Throughput", ul_col), ("Ping", ping_col)]:
+            if traffic_col and traffic_col in analysis_filtered.columns and rf_for_corr in analysis_filtered.columns:
+                pair = pd.DataFrame({
+                    "RF": numeric_series(analysis_filtered[rf_for_corr]),
+                    "Traffic": numeric_series(analysis_filtered[traffic_col])
+                }).dropna()
+                if len(pair) >= 3 and pair["RF"].nunique() > 1 and pair["Traffic"].nunique() > 1:
+                    st.caption(f"Pearson correlation between {rf_for_corr} and {label}: {pair.corr().iloc[0, 1]:.3f} (n={len(pair):,}). Correlation does not establish causation.")
+    else:
+        st.info("No numeric throughput, ping or speed columns were detected.")
 
 
 with tab_mobility:
@@ -1165,12 +1305,12 @@ with tab_mobility:
     m1, m2, m3 = st.columns(3)
     m1.metric(
         "Unique detected cells",
-        f"{filtered['_detected_cell_key'].nunique():,}"
+        f"{analysis_filtered['_detected_cell_key'].nunique():,}"
         if cell_identity_cols else "Not available"
     )
 
     if event_col:
-        event_text = filtered[event_col].fillna("").astype(str)
+        event_text = analysis_filtered[event_col].fillna("").astype(str)
         handover_mask = event_text.str.contains(
             r"handover|ho_|irat", case=False, regex=True
         )
@@ -1183,7 +1323,7 @@ with tab_mobility:
 
     m3.metric(
         "Rows with timestamp",
-        f"{filtered['_parsed_time'].notna().sum():,}"
+        f"{analysis_filtered['_parsed_time'].notna().sum():,}"
     )
 
     if not cell_summary.empty:
@@ -1211,7 +1351,7 @@ with tab_mobility:
     if event_col:
         st.markdown("**Event / details distribution**")
         events = (
-            filtered[event_col].fillna("Blank").astype(str)
+            analysis_filtered[event_col].fillna("Blank").astype(str)
             .value_counts().head(25)
         )
         st.dataframe(
@@ -1398,6 +1538,153 @@ with tab_cell_compare:
                 )
 
 
+with tab_nr:
+    st.markdown("#### 5G NR radio and scheduler measurements")
+    st.caption("Only source fields actually detected are analysed. SS-RSRP/RSRQ/SINR are distinct from LTE-style RSRP/RSRQ/SINR.")
+    nr_names = ["SS-RSRP", "SS-RSRQ", "SS-SINR", "CSI-RSRP", "CSI-RSRQ", "CSI-SINR"]
+    nr_rows = []
+    for name in nr_names:
+        source = advanced_cols.get(name)
+        if source:
+            vals = numeric_series(analysis_filtered[source]).dropna()
+            if not vals.empty:
+                nr_rows.append({"Parameter": name, "Source column": source, "Samples": len(vals), "Average": round(vals.mean(), 2), "Min": round(vals.min(), 2), "Max": round(vals.max(), 2)})
+    if nr_rows:
+        st.dataframe(pd.DataFrame(nr_rows), hide_index=True, use_container_width=True)
+        selected_nr = st.selectbox("NR measurement trend", [r["Parameter"] for r in nr_rows], key="nr_trend_select")
+        nr_source = advanced_cols[selected_nr]
+        nr_series = analysis_filtered[["_parsed_time", nr_source]].dropna(subset=[nr_source]).copy()
+        if nr_series["_parsed_time"].notna().any():
+            nr_series = nr_series.sort_values("_parsed_time").set_index("_parsed_time")
+            st.line_chart(nr_series[nr_source], height=280)
+        else:
+            st.line_chart(numeric_series(nr_series[nr_source]).reset_index(drop=True), height=240)
+    else:
+        st.info("No SS-RSRP, SS-RSRQ, SS-SINR or CSI radio measurements were detected in this dataset.")
+    scheduler_rows = []
+    for name in ["MCS", "CQI", "RI", "Modulation", "Bandwidth", "SSB Index", "TDD Pattern", "CA Status", "Secondary Cell", "gNB ID", "NCI"]:
+        source = advanced_cols.get(name)
+        if source:
+            values = safe_unique(analysis_filtered[source])
+            scheduler_rows.append({"Parameter": name, "Source column": source, "Unique values": analysis_filtered[source].nunique(dropna=True), "Observed values (sample)": ", ".join(values[:15])})
+    if scheduler_rows:
+        st.markdown("#### Scheduler, beam and carrier information")
+        st.dataframe(pd.DataFrame(scheduler_rows), hide_index=True, use_container_width=True)
+    st.caption("MCS, CQI, RI, modulation, SSB/beam, CA and gNB/NCI fields depend on handset/logger support. No values are inferred from RSRP.")
+
+with tab_qos:
+    st.markdown("#### User-experience and traffic quality")
+    qos_specs = [("DL Throughput", "DL Throughput"), ("UL Throughput", "UL Throughput"), ("Ping latency", "Ping"), ("Jitter", "Jitter"), ("Packet loss", "Packet Loss")]
+    qos_stats = []
+    for label, key in qos_specs:
+        source = mapping.get(key)
+        if source:
+            vals = numeric_series(analysis_filtered[source]).dropna()
+            if not vals.empty:
+                qos_stats.append({"Metric": label, "Source": source, "Samples": len(vals), "Average": round(vals.mean(), 3), "Median": round(vals.median(), 3), "Minimum": round(vals.min(), 3), "Maximum": round(vals.max(), 3), "P95": round(vals.quantile(.95), 3)})
+    if qos_stats:
+        st.dataframe(pd.DataFrame(qos_stats), hide_index=True, use_container_width=True)
+        traffic_options = [key for _, key in qos_specs if mapping.get(key) and numeric_series(analysis_filtered[mapping[key]]).notna().any()]
+        if traffic_options:
+            selected_qos = st.selectbox("Traffic / QoS trend", traffic_options, format_func=lambda x: "Ping latency" if x == "Ping" else x, key="qos_trend")
+            qcol = mapping[selected_qos]
+            qdata = analysis_filtered[["_parsed_time", qcol]].dropna(subset=[qcol]).copy()
+            if qdata["_parsed_time"].notna().any():
+                qdata = qdata.sort_values("_parsed_time").set_index("_parsed_time")
+                st.line_chart(qdata[qcol], height=280)
+            else:
+                st.line_chart(numeric_series(qdata[qcol]).reset_index(drop=True), height=240)
+    else:
+        st.info("No numeric throughput, latency, jitter or packet-loss fields were detected.")
+    st.warning("A single Ping/Latency field is not sufficient to calculate jitter or packet loss. Those KPIs are shown only when explicitly present in the source logs.")
+
+with tab_neighbour:
+    st.markdown("#### Neighbour visibility and PCI reuse screening")
+    pci_col = mapping.get("PCI")
+    id_col = mapping.get("Cell ID")
+    if pci_col and pci_col in analysis_filtered.columns:
+        nd = analysis_filtered.dropna(subset=[pci_col, lat_col, lon_col]).copy()
+        nd[pci_col] = nd[pci_col].astype(str).str.strip()
+        nd = nd[nd[pci_col].ne("")]
+        if not nd.empty:
+            pci_summary = nd.groupby(pci_col).agg(Samples=(pci_col, "size"), Cell_IDs=(id_col, "nunique") if id_col else (pci_col, "nunique"), Mean_Latitude=(lat_col, "mean"), Mean_Longitude=(lon_col, "mean")).reset_index().rename(columns={pci_col:"PCI / PSC", "Cell_IDs":"Distinct Cell IDs"})
+            pci_summary["Potential PCI reuse"] = pci_summary["Distinct Cell IDs"].gt(1).map({True:"Review", False:"Not observed"})
+            st.dataframe(pci_summary, hide_index=True, use_container_width=True)
+            st.caption("A PCI observed with multiple Cell IDs is a reuse indicator for engineering review, not proof of a collision. Confirm with synchronized neighbour and RF measurements.")
+            # Approximate geographic co-observation bins; 0.001 degree is roughly 100 m.
+            nd["_lat_bin"] = nd[lat_col].round(3)
+            nd["_lon_bin"] = nd[lon_col].round(3)
+            pairs = []
+            for (la, lo), group in nd.groupby(["_lat_bin", "_lon_bin"]):
+                vals = sorted(group[pci_col].dropna().astype(str).unique())
+                if len(vals) > 1:
+                    for i, a in enumerate(vals):
+                        for b in vals[i+1:]:
+                            pairs.append({"PCI A":a, "PCI B":b, "Approx. area latitude":la, "Approx. area longitude":lo, "Samples in area":len(group)})
+            if pairs:
+                st.markdown("**PCIs observed in the same approximate geographic area**")
+                st.dataframe(pd.DataFrame(pairs).drop_duplicates(["PCI A","PCI B","Approx. area latitude","Approx. area longitude"]), hide_index=True, use_container_width=True)
+            else:
+                st.info("No overlapping PCI observations found at the approximate 100 m geographic bin resolution.")
+        else:
+            st.info("No usable PCI/PSC and GPS records are available.")
+    else:
+        st.info("PCI/PSC column was not detected. Neighbour and PCI reuse screening is unavailable.")
+
+with tab_sessions:
+    st.markdown("#### Compare another drive-test session")
+    st.caption("Upload a second Gyokov TXT, CSV or Excel file. The comparison uses matching RF field names and does not merge or overwrite your current dataset.")
+    second_file = st.file_uploader("Upload comparison session", type=["txt","csv","xlsx","xls"], key="second_session_upload")
+    if second_file is not None:
+        try:
+            ext = Path(second_file.name).suffix.lower()
+            if ext == ".txt":
+                second_df = read_gyokov_txt(second_file)
+            elif ext == ".csv":
+                second_df = pd.read_csv(second_file, low_memory=False)
+            else:
+                second_df = pd.read_excel(second_file)
+            second_rf = {name: find_col(second_df.columns, aliases) for name, aliases in rf_candidates.items()}
+            session_rows = []
+            for name in available_rf:
+                col_a = rf_source_cols.get(name)
+                col_b = second_rf.get(name)
+                if col_a and col_b:
+                    a = numeric_series(analysis_filtered[col_a]).dropna()
+                    b = numeric_series(second_df[col_b]).dropna()
+                    if not a.empty or not b.empty:
+                        session_rows.append({"Metric":name,"Session A samples":len(a),"Session A average":round(a.mean(),2) if not a.empty else np.nan,"Session B samples":len(b),"Session B average":round(b.mean(),2) if not b.empty else np.nan,"Average difference (B-A)":round(b.mean()-a.mean(),2) if not a.empty and not b.empty else np.nan})
+            if session_rows:
+                session_compare = pd.DataFrame(session_rows)
+                st.dataframe(session_compare, hide_index=True, use_container_width=True)
+                st.bar_chart(session_compare.set_index("Metric")[["Session A average","Session B average"]])
+                st.download_button("Download session comparison CSV", session_compare.to_csv(index=False).encode("utf-8-sig"), file_name="drive_test_session_comparison.csv", mime="text/csv")
+            else:
+                st.warning("No matching numeric RF parameters were found between the two sessions.")
+            st.caption(f"Session B: {len(second_df):,} rows, {len(second_df.columns):,} columns. This is a summary comparison; geographic route comparison requires valid coordinates in both sessions.")
+        except Exception as exc:
+            st.error(f"Could not read comparison session: {exc}")
+    else:
+        st.info("Upload a second session to compare average RF performance against the current filtered session.")
+
+with tab_quality:
+    st.markdown("#### Measurement integrity and data completeness")
+    st.dataframe(data_quality_df, hide_index=True, use_container_width=True)
+    quality_checks = []
+    for name, col in [("Latitude",lat_col),("Longitude",lon_col),("PCI / PSC",mapping.get("PCI")),("Cell ID",mapping.get("Cell ID")),("Timestamp",mapping.get("Timestamp")),("RSRP",rf_source_cols.get("RSRP")),("RSRQ",rf_source_cols.get("RSRQ")),("SINR",rf_source_cols.get("SINR"))]:
+        if col and col in raw_df.columns:
+            missing = int(raw_df[col].isna().sum() + raw_df[col].astype(str).str.strip().eq("").sum())
+            quality_checks.append({"Field":name,"Source column":col,"Missing records":missing,"Completeness (%)":round((len(raw_df)-missing)/len(raw_df)*100,2) if len(raw_df) else 0})
+    st.markdown("**Field completeness**")
+    if quality_checks:
+        st.dataframe(pd.DataFrame(quality_checks), hide_index=True, use_container_width=True)
+    else:
+        st.info("No optional field completeness checks could be calculated.")
+    st.markdown("**Import and processing status**")
+    st.write({"Loaded rows":int(len(raw_df)),"Valid GPS rows":int(gps_count),"Rows used for current network/date analysis":int(len(analysis_filtered)),"Rows currently displayed after RF filters":int(len(filtered)),"Source file":uploaded.name if uploaded is not None else "Live master dataset"})
+    st.caption("Coordinate validation checks legal latitude/longitude ranges. It does not verify GPS accuracy or map-matching quality.")
+
+
 with tab_records:
     st.markdown("#### Filtered RF measurements")
     display_cols = []
@@ -1415,9 +1702,13 @@ with tab_records:
         if col and col not in display_cols:
             display_cols.append(col)
 
-    for key in ["DL Throughput", "UL Throughput", "Ping", "Event"]:
+    for key in ["DL Throughput", "UL Throughput", "Ping", "Jitter", "Packet Loss", "Event"]:
         col = mapping.get(key)
         if col and col not in display_cols:
+            display_cols.append(col)
+
+    for name, col in advanced_cols.items():
+        if col and col in filtered.columns and col not in display_cols:
             display_cols.append(col)
 
     if not display_cols:
@@ -1455,7 +1746,7 @@ with tab_export:
 
     summary_data = []
     for name in available_rf:
-        vals = numeric_series(filtered[rf_source_cols[name]]).dropna()
+        vals = numeric_series(analysis_filtered[rf_source_cols[name]]).dropna()
         if not vals.empty:
             summary_data.append({
                 "Parameter": name,
@@ -1482,10 +1773,11 @@ with tab_export:
 
     try:
         xlsx_bytes = make_excel(
-            export_df, summary_df, cell_export
+            export_df, summary_df, cell_export, quality_summary,
+            data_quality_df, throughput_summary_df
         )
         st.download_button(
-            "⬇️ Download Excel report (measurements + KPI + cell summary)",
+            "⬇️ Download professional Excel report (6 worksheets)",
             data=xlsx_bytes,
             file_name="private_5g_rf_report.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1508,15 +1800,79 @@ with tab_export:
             cell_export, hide_index=True, use_container_width=True
         )
 
+    st.markdown("#### Data quality checks")
+    st.dataframe(data_quality_df, hide_index=True, use_container_width=True)
+    if not throughput_summary_df.empty:
+        st.markdown("#### Traffic KPI preview")
+        st.dataframe(throughput_summary_df, hide_index=True, use_container_width=True)
+
     st.caption(
-        "The Excel export contains filtered measurements, RF KPI summary "
-        "and detected-cell summary. It is not a calibrated propagation "
+        "The Excel export contains measurements, RF KPI, cell summary, "
+        "quality split, data quality and traffic KPIs. It is not a calibrated propagation "
         "or acceptance report."
     )
 
 
+with tab_guide:
+    st.markdown("#### How to use the RF Mapper")
+    st.markdown("""
+    **1. Load your drive-test data**
+    - Upload a Gyokov / G-Net tab-separated TXT file, CSV, or Excel workbook (`.xlsx` / `.xls`).
+    - Alternatively, place Gyokov TXT files in the application's `live_data/incoming` folder and use the live-folder import controls.
+    - The application keeps the original source columns and maps recognised fields to standard RF names for analysis.
+
+    **2. Apply filters**
+    - Use the sidebar to select PLMN, technology, band, TAC, ARFCN, PCI / PSC, Cell ID, date range, RF parameter, quality level, and value range where available.
+    - An empty multi-select means **include all values**. The cell-comparison tab intentionally ignores PCI and Cell ID filters so two cells can be compared side by side.
+
+    **3. Read the RF measurements**
+    | Parameter | What it tells you | Typical unit |
+    |---|---|---|
+    | RSRP | Reference signal strength; indicates received coverage level | dBm |
+    | RSRQ | Reference signal quality; affected by interference and loading | dB |
+    | SINR | Signal compared with interference and noise; higher is generally better | dB |
+    | RSSI | Total received wideband power, including wanted and unwanted energy | dBm |
+    | PCI / PSC | Physical cell identity broadcast by the radio cell | Number |
+    | Cell ID / NCI | Logical cell identity; distinct from PCI | Identifier |
+    | TAC | Tracking Area Code used for mobility / registration area identification | Number |
+    | ARFCN | Radio channel number identifying the carrier frequency | Number |
+
+    **4. Understand the map**
+    - Each point is a GPS-tagged measurement. Point colour identifies PCI / PSC when detected; otherwise it uses the selected RF quality band.
+    - The route joins measurement points in timestamp order when timestamps are available.
+    - The heatmap visualises the selected RF quality score. It is not a calibrated propagation model or guaranteed coverage prediction.
+
+    **5. Understand the quality labels**
+    - The current indicative thresholds are: RSRP `-80 / -90 / -100 dBm`; RSRQ `-10 / -15 / -20 dB`; SINR `20 / 13 / 0 dB`; RSSI `-65 / -75 / -85 dBm`.
+    - These are screening thresholds for visual analysis, not universal 3GPP acceptance limits. Apply your project's agreed acceptance criteria before declaring a location pass or fail.
+
+    **6. Use the additional engineering tabs**
+    - **5G NR:** displays SS-RSRP, SS-RSRQ, SS-SINR, CSI, MCS, CQI, RI, modulation, bandwidth, SSB / beam and carrier-aggregation fields only when they exist in the source file.
+    - **QoS:** summarises throughput, ping / latency, jitter and packet loss when those measurements are explicitly present. Ping alone cannot be used to calculate jitter or packet loss.
+    - **Neighbour / PCI:** screens for PCI reuse patterns. A PCI seen with multiple Cell IDs is an indicator for investigation, not proof of a collision.
+    - **Session Compare:** compares RF averages from a second uploaded session with the active filtered session; it does not merge the sessions.
+    - **Data Quality:** reports GPS and field completeness so missing or invalid records can be identified before interpreting results.
+
+    **7. Export results**
+    - CSV contains the filtered measurement records.
+    - Excel contains filtered measurements, KPI summary, detected cell summary, RF quality split, data quality and traffic KPI sheets when data is available.
+    - The report is an engineering analysis aid. It is not a calibrated RF acceptance or propagation report.
+    """)
+    st.markdown("#### Gyokov / G-Net field mapping")
+    st.dataframe(pd.DataFrame([
+        {"Standard dashboard field": "RSRP", "Recognised source names": "RSRP, Level"},
+        {"Standard dashboard field": "RSSI", "Recognised source names": "RSSI, LTERSSI"},
+        {"Standard dashboard field": "RSRQ", "Recognised source names": "RSRQ, Qual"},
+        {"Standard dashboard field": "SINR", "Recognised source names": "SINR, SNR"},
+        {"Standard dashboard field": "PCI / PSC", "Recognised source names": "PCI, PSC, Physical Cell ID"},
+        {"Standard dashboard field": "Cell ID", "Recognised source names": "Cell ID, CellID, NR Cell ID, NCI, ECI, XCI, CGI"},
+        {"Standard dashboard field": "Coordinates", "Recognised source names": "Latitude / Lat and Longitude / Lon / Long / Lng"},
+    ]), hide_index=True, use_container_width=True)
+    st.caption("A field is only calculated when a matching source column and usable values are present. Missing fields are not fabricated.")
+
+
 st.markdown("---")
 st.caption(
-    "5G Private Network RF Mapper | Local file processing | "
+    "5G Private Network RF Mapper | Dark Engineering Edition | Local file processing | "
     "No data is uploaded by this script to an external analytics service."
 )
